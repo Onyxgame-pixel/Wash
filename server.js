@@ -1,0 +1,236 @@
+"use strict";
+/*
+ * Сервер для Telegram Mini App «Мойка & Биржа».
+ * Без зависимостей, нужен только Node.js 18+.
+ *
+ * Переменные окружения:
+ *   BOT_TOKEN   токен бота из BotFather (обязательно)
+ *   ADMIN_IDS   Telegram ID администраторов через запятую (видят статистику в игре)
+ *   ADMIN_KEY   необязательно: секретный ключ для просмотра статистики в браузере
+ *   PORT        порт (по умолчанию 3000)
+ *   DATA_FILE   путь к файлу с данными (по умолчанию ./data.json)
+ */
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const PORT = Number(process.env.PORT) || 3000;
+const BOT_TOKEN = process.env.BOT_TOKEN || "";
+const ADMIN_IDS = new Set((process.env.ADMIN_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
+const ADMIN_KEY = process.env.ADMIN_KEY || "";
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data.json");
+const MAX_BODY = 512 * 1024;
+const AUTH_MAX_AGE_SEC = 7 * 24 * 3600;
+
+if (!BOT_TOKEN) console.warn("⚠ BOT_TOKEN не задан — все запросы к /api будут отклонены.");
+
+/* ---------- хранилище (JSON-файл) ---------- */
+let db = { users: {} };
+try {
+  db = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+  if (!db || typeof db.users !== "object") db = { users: {} };
+} catch (e) { /* первый запуск */ }
+
+let dirty = false, writing = false;
+const markDirty = () => { dirty = true; };
+function flush(sync) {
+  if (!dirty || writing) return;
+  dirty = false;
+  const tmp = DATA_FILE + ".tmp", body = JSON.stringify(db);
+  if (sync) { fs.writeFileSync(tmp, body); fs.renameSync(tmp, DATA_FILE); return; }
+  writing = true;
+  fs.writeFile(tmp, body, err => {
+    if (err) { writing = false; dirty = true; return console.error("save:", err.message); }
+    fs.rename(tmp, DATA_FILE, e => { writing = false; if (e) { dirty = true; console.error("save:", e.message); } });
+  });
+}
+setInterval(() => flush(false), 3000);
+for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { try { dirty = true; flush(true); } catch (e) {} process.exit(0); });
+
+/* ---------- проверка подписи Telegram initData ---------- */
+function verifyInitData(raw) {
+  if (!raw || !BOT_TOKEN || typeof raw !== "string") return null;
+  try {
+    const p = new URLSearchParams(raw);
+    const hash = p.get("hash");
+    if (!hash || hash.length !== 64) return null;
+    p.delete("hash");
+    const str = [...p.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => k + "=" + v).join("\n");
+    const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
+    const calc = crypto.createHmac("sha256", secret).update(str).digest("hex");
+    if (!crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
+    const age = Date.now() / 1000 - Number(p.get("auth_date") || 0);
+    if (!(age >= -60 && age <= AUTH_MAX_AGE_SEC)) return null;
+    const user = JSON.parse(p.get("user") || "null");
+    if (!user || !user.id) return null;
+    return { user, start_param: p.get("start_param") || "" };
+  } catch (e) { return null; }
+}
+
+/* ---------- пользователи ---------- */
+const displayName = u => String(u.first_name || u.username || "Игрок").slice(0, 24);
+
+function touch(auth) {
+  const id = String(auth.user.id), now = Date.now();
+  let u = db.users[id];
+  if (!u) {
+    u = db.users[id] = {
+      id, created: now, seen: now, name: "", state: null,
+      stats: { worlds: 0, cars: 0, earned: 0, world: 1 },
+      ref: { by: null, count: 0, pending: 0, welcome: false, friends: [] }
+    };
+    // реферал: только для совсем нового игрока, ссылка берётся из подписанных данных Telegram
+    const m = /^ref_(\d{1,15})$/.exec(auth.start_param || "");
+    if (m && m[1] !== id && db.users[m[1]]) {
+      const r = db.users[m[1]];
+      u.ref.by = m[1]; u.ref.welcome = true;
+      r.ref.count++; r.ref.pending++;
+      r.ref.friends.push({ name: displayName(auth.user), at: now });
+      if (r.ref.friends.length > 200) r.ref.friends.shift();
+    }
+  }
+  u.name = displayName(auth.user);
+  u.seen = now;
+  markDirty();
+  return u;
+}
+
+const isAdmin = id => ADMIN_IDS.has(String(id));
+const refInfo = u => ({
+  count: u.ref.count, pending: u.ref.pending, welcome: !!u.ref.welcome,
+  friends: u.ref.friends.slice(-10).map(f => f.name)
+});
+
+function computeStats(st) {
+  let worlds = 0, earned = 0, unlocked = 0;
+  const w = st && st.worlds && typeof st.worlds === "object" ? st.worlds : {};
+  for (const k of Object.keys(w).slice(0, 40)) {
+    const s = w[k];
+    if (!s || typeof s !== "object") continue;
+    if (s.unlocked) unlocked++;
+    if (Array.isArray(s.goalsDone) && s.goalsDone.length > 0 && s.goalsDone.every(x => x === true)) worlds++;
+    const e = Number(s.earned);
+    if (isFinite(e) && e > 0) earned += Math.min(e, 1e15);
+  }
+  const cars = st && st.collection && typeof st.collection === "object" ? Math.min(Object.keys(st.collection).length, 300) : 0;
+  return { worlds: Math.min(worlds, 20), cars, earned, world: Math.max(1, Math.min(unlocked, 20)) };
+}
+
+/* ---------- рейтинг ---------- */
+let lb = { t: 0, list: [] };
+function board() {
+  if (Date.now() - lb.t < 5000) return lb.list;
+  const list = Object.values(db.users).filter(u => u.state).map(u => ({ id: u.id, name: u.name || "Игрок", ...u.stats }));
+  list.sort((a, b) => b.worlds - a.worlds || b.cars - a.cars || b.earned - a.earned);
+  list.forEach((x, i) => { x.rank = i + 1; });
+  lb = { t: Date.now(), list };
+  return list;
+}
+const pub = (p, meId) => ({ rank: p.rank, name: p.name, worlds: p.worlds, world: p.world, cars: p.cars, earned: p.earned, me: p.id === meId });
+
+/* ---------- статистика для владельца ---------- */
+function adminStats() {
+  const now = Date.now(), us = Object.values(db.users);
+  const c = f => us.filter(f).length;
+  return {
+    total: us.length,
+    online: c(u => now - u.seen < 120e3),
+    day: c(u => now - u.seen < 864e5),
+    week: c(u => now - u.seen < 6048e5),
+    new24: c(u => now - u.created < 864e5),
+    new7: c(u => now - u.created < 6048e5),
+    invited: c(u => u.ref.by),
+    time: now
+  };
+}
+function keyOk(k) {
+  if (!ADMIN_KEY || typeof k !== "string") return false;
+  const a = Buffer.from(k), b = Buffer.from(ADMIN_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/* ---------- HTTP ---------- */
+function send(res, code, obj) {
+  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(obj));
+}
+function readBody(req) {
+  return new Promise((ok, fail) => {
+    let n = 0; const ch = [];
+    req.on("data", c => {
+      n += c.length;
+      if (n > MAX_BODY) { fail(Object.assign(new Error("too large"), { code: 413 })); req.destroy(); return; }
+      ch.push(c);
+    });
+    req.on("end", () => {
+      try { ok(ch.length ? JSON.parse(Buffer.concat(ch).toString("utf8")) : {}); }
+      catch (e) { fail(Object.assign(new Error("bad json"), { code: 400 })); }
+    });
+    req.on("error", fail);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, "http://x"), p = url.pathname;
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-init-data");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+
+    if (req.method === "GET" && (p === "/" || p === "/index.html")) {
+      const html = fs.readFileSync(path.join(__dirname, "index.html"));
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+      return res.end(html);
+    }
+    if (p === "/health") return send(res, 200, { ok: true });
+    if (!p.startsWith("/api/")) return send(res, 404, { error: "not found" });
+
+    // просмотр статистики из браузера по ключу: /api/admin/stats?key=ADMIN_KEY
+    if (p === "/api/admin/stats" && keyOk(url.searchParams.get("key"))) return send(res, 200, adminStats());
+
+    const auth = verifyInitData(req.headers["x-init-data"]);
+    if (!auth) return send(res, 401, { error: "unauthorized" });
+    const u = touch(auth);
+
+    if (p === "/api/state" && req.method === "GET")
+      return send(res, 200, { state: u.state, me: { id: u.id, isAdmin: isAdmin(u.id) }, ref: refInfo(u) });
+
+    if (p === "/api/save" && req.method === "POST") {
+      const b = await readBody(req);
+      if (!b || typeof b.state !== "object" || b.state === null || Array.isArray(b.state) || !b.state.worlds)
+        return send(res, 400, { error: "bad state" });
+      u.state = b.state;
+      u.stats = computeStats(b.state);
+      markDirty();
+      return send(res, 200, { ok: true });
+    }
+
+    if (p === "/api/ref" && req.method === "GET") return send(res, 200, refInfo(u));
+
+    if (p === "/api/ref/claim" && req.method === "POST") {
+      const out = { referrer: u.ref.pending, welcome: !!u.ref.welcome, count: u.ref.count };
+      u.ref.pending = 0; u.ref.welcome = false;
+      markDirty();
+      return send(res, 200, out);
+    }
+
+    if (p === "/api/leaderboard" && req.method === "GET") {
+      const all = board();
+      const me = all.find(x => x.id === u.id);
+      return send(res, 200, { top: all.slice(0, 50).map(x => pub(x, u.id)), me: me ? pub(me, u.id) : null, total: all.length });
+    }
+
+    if (p === "/api/admin/stats" && req.method === "GET") {
+      if (!isAdmin(u.id)) return send(res, 403, { error: "forbidden" });
+      return send(res, 200, adminStats());
+    }
+
+    return send(res, 404, { error: "not found" });
+  } catch (e) {
+    send(res, e && e.code === 413 ? 413 : e && e.code === 400 ? 400 : 500, { error: e && e.message });
+  }
+});
+
+server.listen(PORT, () => console.log("Сервер запущен на порту " + PORT));
